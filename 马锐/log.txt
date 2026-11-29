@@ -1,0 +1,147 @@
+Lab 4 学习与提示词记录
+日期 2026-11-19
+
+功能模块一：虚拟内存页操作
+状态：已更新 spec 和提示词，待用于生成和验证。
+
+接口核对
+- pmm.h 中的 page_ref_inc 和 page_ref_dec 是现成的 static inline 函数，返回更新后的引用计数。
+- pmm.h 中的 free_page(page) 是宏，展开为 free_pages(page, 1)。free_pages 实现在 pmm.c 中，把页面交给当前物理内存分配器。
+- 本模块需要在 pmm.c 的 LAB4 function1 标记处补全 page_insert 和 page_remove。
+
+四段式提示词
+
+[PROMPT]
+完成 Lab 4 功能模块一，为内核提供建立、更新和撤销单页映射的能力。
+在 lab4_new/kern/mm/pmm.c 的 LAB4 function1 标记处补全对应实现。
+保留实验标记、现有公开接口和自检代码，复用框架提供的辅助接口。
+
+[RELY]
+- get_pte(pgdir, la, create) 返回目标页表项的地址。create 为 true 时可分配缺失的中间级页表。create 为 false 时只查找。返回的页表项用 PTE_V 检查有效性。
+- page2ppn(page) 返回物理页号。pte_create(ppn, perm) 用物理页号和权限构造页表项，并设置 PTE_V。pte2page(pte) 从有效页表项得到物理页描述符。
+- page_ref_inc(page) 和 page_ref_dec(page) 更新引用计数并返回新值。free_page(page) 把一页交还给分配器。
+- tlb_invalidate(pgdir, la) 使目标虚拟地址的旧翻译失效。内存不足错误码 E_NO_MEM 定义在 libs/error.h。
+
+[GUARANTEE]
+int page_insert(pde_t *pgdir, struct Page *page, uintptr_t la, uint32_t perm);
+void page_remove(pde_t *pgdir, uintptr_t la);
+
+[SPECIFICATION]
+
+page_insert
+前置条件：pgdir 指向有效的根页表，page 指向可用于映射的物理页描述符。la 可以位于页内，操作它所属的虚拟页。
+成功后：返回 0。目标虚拟页映射到 page，页表项有效，使用本次传入的 perm。使 la 对应的旧 TLB 翻译失效。
+- 原地址无有效映射：新页的引用计数加一。
+- 原地址映射到另一物理页：旧页的引用计数减一，降到零时回收。新页的引用计数加一。
+- 原地址已映射到同一物理页：更新目标页表项的权限，该物理页的引用计数保持原值。例如 A 和 B 都映射到 Q，Q 的计数为 2。对 B 再插入 Q 并去掉 B 的写权限后，B 仍映射到 Q，Q 的计数仍是 2，B 的旧 TLB 翻译失效。
+- 无法取得目标页表项：返回 -E_NO_MEM，目标映射未建立，传入物理页的引用计数保持原值。
+
+page_remove
+前置条件：pgdir 指向有效的根页表，la 指定要处理的虚拟页。
+- 有有效映射：清除目标页表项，使 la 对应的旧 TLB 翻译失效，并将物理页的引用计数减一。仅在最后一个引用消失时回收该物理页。
+- 无有效映射：直接返回，页表和引用计数保持原状。删除操作只查找现有页表项，重复删除也应满足此行为。
+- 验收例子：A 和 B 都映射到 Q，Q 的计数为 2。删除 B 后，A 仍映射到 Q，Q 的计数为 1，Q 仍在使用。再删除 A 才使计数归零，Q 此时可以交还给分配器。
+
+验证依据
+查看 pmm.c 中的 check_pgdir 和 tools/test_lab4.c 中的 test_lab4_pmm_basic，重点核对替换映射、同页改权限、最后一个引用的释放和重复删除。
+
+功能模块二：进程创建及初始化（2026-11-19）
+状态：已按规格实现，按本轮要求暂缓构建和验证。
+
+学习记录
+current 代表正在执行的调用线程。proc_init 先把 current 设为 idleproc，再发起第一次 kernel_thread 调用。kernel_thread 准备 trapframe，do_fork 创建并登记子线程，proc_init 按返回的 PID 找到 PCB 并设置 initproc。do_fork 用调用时的 current 设置子线程的 parent，因此将来由 initproc 发起创建时，新子线程的父进程就是 initproc。
+
+四段式提示词
+
+[PROMPT]
+完成 Lab 4 功能模块二，为启动线程建立 idleproc，并创建具备首次运行现场的内核线程 initproc。
+在 lab4_new/kern/process/proc.c 的 LAB4 function2 标记处补全。保留标记、现有接口和测试代码。调度与上下文切换属于模块三。
+
+[RELY]
+- proc.h 提供 proc_struct、context 和 MAX_PROCESS，trap.h 提供 trapframe。
+- kmalloc、kfree 管理 PCB，setup_kstack、put_kstack 管理新线程的内核栈。bootstack 是启动栈，KSTACKSIZE 是内核栈大小，boot_pgdir_pa 是内核页表根的物理地址。
+- current 指向调用线程。get_pid 分配 PID，hash_proc、find_proc 用于登记和查找，proc_list 用于遍历，wakeup_proc 将新线程置为 PROC_RUNNABLE。
+- local_intr_save、local_intr_restore 用于保护进程登记。forkret、forkrets、__trapret 和 kernel_thread_entry 构成首次执行所需的恢复路径。kernel_thread_entry 使用 s0 中的函数地址和 s1 中的参数。
+
+[GUARANTEE]
+static struct proc_struct *alloc_proc(void);
+void proc_init(void);
+int kernel_thread(int (*fn)(void *), void *arg, uint32_t clone_flags);
+int do_fork(uint32_t clone_flags, uintptr_t stack, struct trapframe *tf);
+static void copy_thread(struct proc_struct *proc, uintptr_t esp, struct trapframe *tf);
+static int copy_mm(uint32_t clone_flags, struct proc_struct *proc);
+
+[SPECIFICATION]
+
+alloc_proc
+- 成功时返回初始 PCB。state 为 PROC_UNINIT，pid 为 -1，pgdir 为 boot_pgdir_pa。其余字段处于安全的初始状态，PCB 尚未登记。分配失败时返回 NULL。
+
+proc_init
+- 初始化进程链表和 PID 哈希表。idleproc 的 PID 为 0，使用 bootstack，处于 PROC_RUNNABLE，need_resched 为真。创建子线程之前，current 指向 idleproc。
+- 创建运行 init_main 的内核线程，参数为 "Hello world!!"。按返回的 PID 找到子线程的 PCB 并赋给 initproc。initproc 的 PID 为 1，名字为 init，parent 指向 idleproc。
+- 返回时 current 仍指向 idleproc，initproc 已有独立的内核栈和首次运行现场，处于 PROC_RUNNABLE。无法建立必需的启动线程时，报告错误并终止初始化。
+
+kernel_thread
+- fn 是线程入口，arg 是需要原样传给它的参数。临时 trapframe 的 s0 携带 fn，s1 携带 arg，epc 指向 kernel_thread_entry。status 置位 SPP 和 SPIE，清除 SIE。
+- 保留调用者的 clone_flags 并加上 CLONE_VM，以默认栈参数调用 do_fork。返回子线程 PID 或负错误码。
+
+do_fork
+- 前置条件是 current 指向发起创建的线程，tf 提供有效初始现场。成功后，子线程的 parent 指向这次调用的 current。例如当前线程是 idleproc 时，子线程的父进程是 idleproc。当前线程是 initproc 时，子线程的父进程是 initproc。
+- 子线程有独立 PCB 和内核栈、正确的初始现场和唯一 PID。资源准备完毕后，在关中断保护下分配 PID、登记到进程链表和哈希表、增加线程数并置为可运行。成功返回新 PID。
+- 达到线程数量上限返回 -E_NO_FREE_PROC。PCB 分配失败返回 -E_NO_MEM。新 PCB 已取得但栈分配失败时，只释放新 PCB。栈已分配而后续步骤失败时，先释放新栈，再释放新 PCB。失败后进程登记和线程数保持原值。
+
+copy_thread
+- 新线程已有内核栈。将临时 trapframe 复制到新线程栈上，proc->tf 指向副本，子线程的 a0 为 0。esp 非零时用它作为恢复后的 sp，esp 为零时使用新线程自己的内核栈。
+- context.ra 指向 forkret，context.sp 指向栈上的 trapframe。首次切换可以从 forkret 恢复现场并进入 kernel_thread_entry。
+
+copy_mm
+- Lab 4 的内核线程共享内核页表，子线程的 mm 为 NULL。完成这一阶段的地址空间处理后返回 0。
+
+验证依据
+后续使用 tools/test_lab4.c 中的 test_lab4_process_create 检查两个启动线程的状态、栈和父子关系。另可推演 current 为 initproc 时的创建，以及栈分配失败后的资源回收。
+
+功能模块三：进程调度（2026-11-21）
+状态：已按规格实现，构建和评测待进行。
+
+学习记录
+第一次调度由 idleproc 发起。schedule 清除 idleproc 的 need_resched，跳过睡眠线程并选中可运行的 initproc。proc_run 保存旧 current 后更新 current。switch_to 把 CPU 当时的 ra 保存到 idleproc 的 context，再从 initproc 的 context 加载模块二已写好的 forkret 地址。ret 进入 forkret，随后从预设的 trapframe 恢复现场，sret 跳到 kernel_thread_entry。
+
+四段式提示词
+
+[PROMPT]
+完成 Lab 4 功能模块三，让内核可以选择可运行线程并切换执行现场。
+在 lab4_new 下的 kern/process/proc.c、kern/schedule/sched.c 和 kern/process/switch.S 的 LAB4 function3 标记下补全实现在对应文件中的函数。保留现有的进程创建代码、Trap 返回路径、标记和测试。
+
+[RELY]
+- proc_struct 中的 state、need_resched、runs、pgdir、context 和 list_link，以及 current、idleproc 和 proc_list。
+- proc_list 是带哨兵的环形链表，使用 list_next 和 le2proc 查找线程。可运行状态为 PROC_RUNNABLE。
+- local_intr_save 和 local_intr_restore 保存并恢复原有的中断状态。write_csr、SATP_MODE_SV39、RISCV_PGSHIFT 和 flush_tlb 用于切换 Sv39 页表并刷新翻译缓存。
+- switch_to 的两个 context 指针分别由 a0 和 a1 传入。使用 riscv.h 的 STORE、LOAD 和 REGBYTES，偏移遵循 proc.h 中 struct context 的字段顺序。
+
+[GUARANTEE]
+void cpu_idle(void);
+void schedule(void);
+void proc_run(struct proc_struct *proc);
+void switch_to(struct context *from, struct context *to);
+
+[SPECIFICATION]
+
+cpu_idle
+- 内核初始化后以 idleproc 的身份进入空闲循环。current->need_resched 为真时调用 schedule，循环持续运行。
+
+schedule
+- 在关中断保护下清除调用线程的 need_resched。current 为 idleproc 时从链表头开始，否则从 current 的下一项开始。跳过哨兵项和不可运行线程，环绕至起点为止。
+- 选择遇到的第一个 PROC_RUNNABLE 线程。没有可运行线程时选择 idleproc。增加选中线程的 runs，由 proc_run 完成必要的切换。
+- 这次调用恢复执行时，恢复进入 schedule 时的中断状态。
+
+proc_run
+- 当目标线程就是 current 时直接返回。
+- 目标线程不同时，在关中断保护下保存旧线程指针、更新 current。用目标线程的 pgdir 生成 Sv39 satp，MODE 位于最高 4 位，物理页号由页表根物理地址右移 RISCV_PGSHIFT 得到。
+- 更新 satp 后刷新 TLB，将旧线程的 context 和目标线程的 context 传给 switch_to。旧线程将来从该调用点恢复执行时，恢复原有中断状态。
+
+switch_to
+- 按 struct context 的布局，将当前 ra、sp 和 s0 至 s11 保存到 from，再从 to 恢复这些寄存器。
+- ret 使用恢复后的 ra。目标线程是首次运行时，ra 为 forkret，之后沿已有 Trap 返回路径启动线程。目标线程以前运行过时，ra 是它上次调用 switch_to 的返回地址。
+
+验证依据
+后续使用 tools/test_lab4.c 中的 test_lab4_schedule 验证额外创建的两个线程都能运行，并检查 initproc 的输出。规格还覆盖跳过睡眠线程、找不到可运行线程时退回 idleproc，以及选中自身时直接继续执行。
