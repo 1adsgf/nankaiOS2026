@@ -1,0 +1,224 @@
+Lab5 学习与提示词记录
+日期 2026-12-04
+
+功能模块一　用户态系统调用
+
+[PROMPT]
+在 lab5/lab5_new 中完成模块一，让用户程序通过 ecall 请求内核服务，
+并从 a0 取得返回结果。直接修改 kern/trap/trap.c 和
+kern/syscall/syscall.c，保留现有 Trap 处理和实验标记。
+进程创建、装载、等待和退出的具体逻辑交给相应的进程模块。
+
+[RELY]
+- user/libs/syscall.c 定义了寄存器约定：a0 传调用号，
+  a1–a5 传参数，返回值放回 a0。
+- libs/unistd.h 定义 SYS_* 调用号；libs/error.h 定义 E_INVAL。
+- trap() 已把本次现场挂到 current->tf。
+  struct trapframe 的 cause、epc 和 gpr 用于识别和处理系统调用。
+- proc.h 声明了 do_exit、do_fork、do_wait、do_execve、
+  do_yield、do_kill；控制台输出使用 cputchar。
+
+[GUARANTEE]
+- 更新 void exception_handler(struct trapframe *tf)。
+- 实现 void syscall(void)。
+- 实现现有分发表中的九个处理函数，签名统一为
+  static int sys_xxx(uint64_t arg[])。
+  对应 exit、fork、wait、exec、yield、kill、getpid、putc、pgdir。
+
+[SPECIFICATION]
+- 收到 CAUSE_USER_ECALL 后，将保存的 epc 增加 4，再分发调用。
+  从 a1–a5 取得参数，将处理函数的返回值写回保存的 a0。
+- 调用号超出分发表范围，或对应位置没有处理函数时，
+  在 a0 返回 -E_INVAL。
+- getpid 返回 current->pid。putc 输出一个字符，成功返回 0。
+  进程相关调用把参数按现有接口交给对应的 do_* 函数。
+  用户指针须在实际读写前按访问方向检查。
+- pgdir 应提供页表查看功能。当前 print_pgdir() 只有声明。
+  若需要补齐该入口，允许在 kern/mm/pmm.c 中补它的实现。
+- 验收：当 epc 为 0x1000、a0 为 SYS_getpid 时，处理后 epc
+  应为 0x1004，a0 应为当前 PID。调用号为 0 时，
+  a0 应为 -E_INVAL。若完整构建仍依赖后续模块，记录具体缺项。
+
+实现与验证
+- Trap 入口识别 CAUSE_USER_ECALL 并将 epc 加 4。系统调用分发表读取完整的
+  RV64 调用号，检查范围及空表项，再把处理结果写回原 Trap frame 的 a0。
+- wait 的可选状态指针检查可写性，exec 的名字及 ELF 数据检查可读性。
+  pgdir 输出当前用户地址空间内的有效映射和权限。
+- 第一次编译发现项目提供了 bool，但没有定义 true 和 false。改用项目其他
+  user_mem_check() 调用采用的 1 和 0，三个改动文件均通过交叉编译。
+- QEMU 隔离验证通过课程的系统调用断言，以及完整 64 位越界调用号、
+  wait/exec 指针检查、putc 和页表输出检查。
+- 隔离验证使用构造的 Trap frame，临时应用启动和编译兼容调整，并为
+  do_wait、do_execve、do_yield、do_kill 提供返回 -E_UNIMP 的占位。
+  完整 Lab5 构建仍需解决上述四个接口及 kmalloc.c 的类型错误。
+
+功能模块二　创建并装载第一个用户进程
+
+[PROMPT]
+在 lab5/lab5_new/kern/process/proc.c 中完成模块二。
+让 init_main() 创建一个从 user_main() 开始运行的内核线程，
+让这个线程装载选定的用户 ELF，并在同一个进程中切到 U 态执行。
+直接修改实际文件，保留实验标记，复用已迁入的线程创建和 Trap 返回代码。
+默认用 hello 验证，评测指定其他用户程序时使用评测选中的程序。
+
+[RELY]
+- proc.c 已有 kernel_thread()、copy_thread()、setup_pgdir()、
+  put_pgdir()，以及 KERNEL_EXECVE 和 KERNEL_EXECVE2 宏。
+- libs/elf.h 提供 elfhdr、proghdr 和 ELF_PT_LOAD。
+  e_entry 是入口，p_offset 是文件偏移，p_va 是装载地址，
+  p_filesz 是文件中的段大小，p_memsz 是内存中的段大小。
+- mm_create()、mm_map()、pgdir_alloc_page() 可用于建立用户地址空间。
+  USTACKTOP 是用户栈顶。exit_mmap()、put_pgdir() 和 mm_destroy()
+  用于按当前持有的资源清理地址空间。
+- forkrets(tf) 可以接入 __trapret，恢复现场后执行 sret。
+
+[GUARANTEE]
+检查并按模块二要求完善以下接口，保持函数签名一致：
+
+static struct proc_struct *alloc_proc(void);
+int kernel_thread(int (*fn)(void *), void *arg, uint32_t clone_flags);
+static int init_main(void *arg);
+static int user_main(void *arg);
+static int kernel_execve(const char *name, unsigned char *binary, size_t size);
+int do_execve(const char *name, size_t len, unsigned char *binary, size_t size);
+static int load_icode(unsigned char *binary, size_t size);
+int do_wait(int pid, int *code_store);
+
+[SPECIFICATION]
+1. 创建线程
+   alloc_proc() 初始化进程控制块及 Lab5 新增的等待和父子关系字段。
+   kernel_thread() 准备从 S 态开始执行的现场。
+   init_main() 创建以 user_main() 为入口的子线程，并等待子进程退出。
+   user_main() 选中嵌入内核镜像的 ELF，调用 kernel_execve()。
+
+2. 装载程序
+   do_execve() 替换当前进程的程序映像，保持 PID 和父子关系。
+   如果输入数据位于旧地址空间，保证装载期间仍能安全读取所需数据。
+   load_icode() 校验 ELF 头和段的范围，对每个可装载段建立用户映射，
+   按段权限复制 p_filesz 字节，并把 p_memsz 中剩余的字节清零。
+   建立可写的用户栈。遇到非法 ELF 或资源不足时，释放本次已取得的资源。
+
+3. 首次进入用户态
+   装载成功后，当前进程使用新页表。
+   trapframe 的 epc 等于 ELF 的 e_entry，保存的 sp 等于 USTACKTOP，
+   SPP 为 0。kernel_execve() 通过现成的 Trap 返回路径执行 sret。
+   验收条件是单步执行 sret 后，pc 落到用户程序的 _start，
+   sp 指向用户栈顶，CPU 处于 U 态。
+
+4. 等待和回收
+   do_wait() 只能回收当前进程的子进程。pid 为 0 时等待任意子进程。
+   有符合条件的子进程但尚未退出时，按框架的等待机制睡眠。
+   子进程退出后回收其进程控制块和内核栈。
+   code_store 非空时，检查可写性后再写入退出码。
+
+5. 验证
+   先验证装载和首次进入 U 态，再结合模块一检查 hello 能否打印 PID。
+   退出和回收的完整测试要与模块四的 do_exit() 一起验证。
+   记录实际编译结果、运行结果，以及仍依赖的接口。
+
+实现与验证
+- 复用 alloc_proc() 的结构体清零和 kernel_thread() 的 S 态入口。
+  init_main 创建 user_main 子线程。装载完成之前保留旧地址空间，
+  新页表提交后才减少旧地址空间的引用计数。
+- ELF 装载按段权限映射页面并清零 BSS，用户栈最低一页留作保护页。
+  do_wait 检查父子关系和退出码指针，睡眠前登记 WT_CHILD，回收时
+  从进程链表和哈希表移除子进程，再释放内核栈和进程控制块。
+- 修正映射重叠检查、Sv39 非叶页表项权限和空页表回收。QEMU 默认固件
+  在旧 loader 参数下的下一跳是 0。启动参数改用 -kernel，开启分页时
+  使用临时恒等映射，内核运行在高地址后清除此映射。
+  此外修正了 kmalloc.c 向 kva2page() 传入整数的 GCC 16 编译错误。
+- QEMU/GDB 在 sret 前读到 sepc=0x800020、sp=0x80000000、SPP=0。
+  单步后 pc=0x800020、sp=0x80000000、priv=0。hello 打印 PID 2，
+  pgdir 可由构建参数选中。两次都通过了 init 的内存回收检查。
+- 临时验证通过了非法 ELF 回滚、跨页 BSS 清零、从用户地址空间传入
+  ELF 的 exec、exec 前后 PID 一致，以及 wait 写回退出码。
+- 在课程评分脚本注入测试的 hello 构建中，进程创建、系统调用和
+  进程控制三项断言也全部通过。
+- 参与验证的课程代码已交叉编译。QEMU 验证使用了临时的模块四退出和
+  控制接口，工作区仍缺 do_yield、do_kill 和正式的 do_exit。
+
+功能模块三　复制用户进程
+
+[PROMPT]
+完成 Lab5 的 fork 路径。修改 kern/process/proc.c、kern/mm/vmm.c
+和 kern/mm/pmm.c 的模块三标记处，复用已有的进程创建、内核栈分配
+和 trapframe 初始化代码。普通 fork 为子进程建立独立的用户地址空间。
+
+[RELY]
+- do_fork() 已有分配进程控制块、设置内核栈、登记 PID 和唤醒子进程的流程。
+  copy_thread() 已将子进程 trapframe 中的 a0 设为 0。
+- mm_struct 管理地址空间，vma_struct 记录地址区间及权限。
+  可用 mm_create()、setup_pgdir()、mm_map() 和 mm_count_inc()。
+- get_pte() 查页表项，pte2page() 找到源物理页，page2kva() 提供
+  内核可访问的页地址，page_insert() 建立映射并维护引用计数。
+
+[GUARANTEE]
+完善 do_fork() 和 copy_mm()，实现 dup_mmap() 和 copy_range()。
+保留公开接口签名和实验标记。
+
+[SPECIFICATION]
+1. copy_mm() 区分三种情况。父进程没有用户地址空间时，子线程沿用
+   内核页表。指定 CLONE_VM 时，共享父进程的 mm 和页表并增加引用计数。
+   普通 fork 创建独立的 mm 和页表，再调用 dup_mmap()。
+2. dup_mmap() 按父进程的区域复制地址范围和权限。copy_range() 在
+   相同虚拟地址上为已经映射的用户页分配新物理页、复制内容并建立
+   具有相同访问权限的映射。源地址空间中没有映射的位置继续保持空缺。
+3. 子进程继承已推进到 ecall 下一条指令的 epc。父进程从 fork()
+   得到子进程 PID，子进程从 fork() 得到 0。
+4. 子进程准备完成后才能登记并唤醒。任一步失败时，释放本次已取得的
+   页、页表、内核栈和进程控制块，保持父进程的映射和引用计数正确。
+5. 验证父子进程能读到相同的变量初值。子进程改写变量后，父进程仍
+   读到原值。模块四接入后，再用 forktest 验证多次 fork 和回收。
+
+功能模块四　退出、让出与终止
+
+[PROMPT]
+在 kern/process/proc.c 中实现 exit、yield 和 kill 的内核处理，
+与模块二的 do_wait() 接通。检查 kern/trap/trap.c 的调度和异常
+退出路径，保证主动让出、被终止和用户态异常都能按预期收尾。
+
+[RELY]
+- do_wait() 已能查找子进程、按 WT_CHILD 睡眠，并回收僵尸进程。
+- mm_count_dec()、exit_mmap()、put_pgdir() 和 mm_destroy()
+  可用于释放退出进程的地址空间。
+- PROC_ZOMBIE 表示进程已退出、等待回收。PF_EXITING 表示已请求退出。
+  WT_INTERRUPTED 标记可中断的等待。wakeup_proc() 和 schedule()
+  用于唤醒和切换进程。
+
+[GUARANTEE]
+实现 int do_exit(int error_code)、int do_yield(void)
+和 int do_kill(int pid)。保留现有系统调用接口和实验标记。
+
+[SPECIFICATION]
+1. do_exit() 保护 idleproc 和 initproc。退出当前用户地址空间前，
+   先切回内核页表。若它是该地址空间的最后一个使用者，再释放地址空间。
+2. do_exit() 保存退出码，把当前进程置为 PROC_ZOMBIE，并唤醒正在
+   等待它的父进程。将其子进程交给 initproc，已经退出的子进程也要
+   能被 initproc 回收。调用 schedule() 后，退出进程不再继续执行。
+   内核栈和进程控制块由 do_wait() 回收。
+3. do_yield() 设置 current->need_resched 并返回 0，由现有 Trap
+   返回路径安排调度。
+4. do_kill() 校验 PID，并给可终止的目标设置 PF_EXITING。目标若在
+   可中断等待中，唤醒它，让它在自己的执行路径上进入 do_exit()。
+   对非法 PID 返回 -E_INVAL，重复终止请求也要有明确的错误结果。
+5. 检查时钟中断能否让不主动 yield 的用户进程让出 CPU。
+   检查无法恢复的用户态异常能否终止对应进程，让父进程继续回收。
+6. 用 exit 验证退出码和回收，用 yield 验证让出，用 spin 验证
+   父进程能终止并回收一个一直忙循环的子进程。
+
+模块三、四实现与验证
+- 普通 fork 复制 VMA 以及已经映射的物理页，保留相同的虚拟地址和
+  访问权限。CLONE_VM 共享 mm 和页表，并增加地址空间引用计数。
+  内存不足时回收目标地址空间的部分拷贝，子进程准备好后才登记。
+- do_exit 先切回内核页表，再按引用计数释放用户映射。退出进程进入
+  PROC_ZOMBIE，通知父进程。转交孤儿进程时保留它们在全局进程表中的登记。
+  do_kill 唤醒可中断等待中的目标。时钟中断通过 Trap 返回路径触发
+  用户进程调度，无法恢复的用户异常进入进程退出路径。
+- 首轮完整评分 116/130。GCC 16 将 divzero 中的 C 除零优化成了
+  不含除法指令的代码，因此改用 divw 测试 RISC-V 的除零结果，评分
+  脚本和预期输出保持原样。forktest 结束时空闲页少 2，定位到 SLOB
+  保留完全空闲的页。改为合并同一页内的空闲块，并将全空闲页归还 PMM。
+- 最终在 WSL/QEMU 临时副本运行 make grade，13 项用例通过，130/130。
+  额外验证通过了父子全局变量和栈变量隔离、CLONE_VM 引用计数、未映射
+  区域复制和内存不足回滚。waitkill 通过，forktree 独立运行观察到
+  31 个节点并通过内存回收检查。
